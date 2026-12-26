@@ -1,54 +1,78 @@
-using System.Collections;
-using System.Collections.Generic;
 using UnityEngine;
-using Photon.Pun;
-public class NightMask : MonoBehaviourPunCallbacks//這個腳本只有本地端會執行
+
+/// <summary>
+/// 夜晚視野總管（僅本地端視覺）：每幀依玩家實際位置計算所在空間，並把 VisibilityRules 的結果套用到
+/// - 靜態場景：交給 LodgeLighting 以漸變的方式壓暗／亮起客房與走廊。
+/// - 動態資訊：玩家、屍體、名字、電腦畫面在規則改變的同一幀立即顯示或停止繪製。
+/// 場景明暗再怎麼調整都不影響資訊可見性，兩者完全分離。
+/// </summary>
+[DefaultExecutionOrder(150)]
+public class NightMask : MonoBehaviour
 {
-    [SerializeField]GameObject InsideMask;
-    [SerializeField]GameObject OutsideMask;
     private GameManager _gm;
-    void Start(){
-        _gm = GameObject.Find("GameManager").GetComponent<GameManager>();
+    private bool _instant = true;
+    private int _viewerRoom = -2;
+    private bool _rules;
+
+    /// <summary>目前是否套用夜晚視野限制。</summary>
+    public bool RulesActive { get { return _rules; } }
+    public int ViewerRoom { get { return _viewerRoom; } }
+
+    private void Start()
+    {
+        _gm = GameManager.Instance;
     }
-    public void SwitchToInside(){//進入室內
-        _gm.CallRpcSwitchAnimatorNightmaskBool(PhotonNetwork.LocalPlayer.NickName, false);//通知所有人檢查一次
-        foreach(var kvp in PhotonNetwork.CurrentRoom.Players){
-            if(PhotonNetwork.LocalPlayer != kvp.Value && _gm.playerMap[kvp.Value][0] == 1){//如果還活著且不是自己
-                GameObject player = GameObject.Find(kvp.Value.NickName + "(player)");
-                if(player.GetComponent<PlayerController>().canRing){//如果我在裡面且其他玩家在外面
-                    player.GetComponent<Animator>().SetBool("night_mask", true);
-                    GameObject.Find(kvp.Value.NickName + "(player)").transform.Find("Canvas")
-                    .transform.Find("Name").gameObject.GetComponent<UnityEngine.UI.Text>().text = "";
-                }
-            }
+
+    /// <summary>階段切換或傳送後呼叫：下一次套用時場景明暗直接到位，不做漸變。</summary>
+    public void RefreshNightVisibility(bool instant = false)
+    {
+        if (instant) _instant = true;
+        Apply();
+    }
+
+    private void LateUpdate()
+    {
+        Apply();
+    }
+
+    private void Apply()
+    {
+        if (_gm == null) _gm = GameManager.Instance;
+        if (_gm == null || _gm.MapBuilder == null || !_gm.MapBuilder.IsBuilt) return;
+
+        LodgePlan plan = _gm.MapBuilder.Plan;
+        PlayerController me = _gm.GetLocalPlayerController();
+        _rules = VisibilityRules.NightRulesApply(_gm.CurrentPhase, _gm.isPlayerAlive);
+        foreach (PlayerController body in _gm.GetAllPlayerBodies())
+        {
+            if (body != null) body.UpdateOccupancy(plan);
         }
-        
-        print("SwitchToInside");
-    }
-    public void SwitchToOutside(){//離開室內
-        _gm.CallRpcSwitchAnimatorNightmaskBool(PhotonNetwork.LocalPlayer.NickName, true);//通知所有人檢查一次
-        foreach(var kvp in PhotonNetwork.CurrentRoom.Players){//傳送玩家
-            if(PhotonNetwork.LocalPlayer != kvp.Value){//如果還活著
-                GameObject player = GameObject.Find(kvp.Value.NickName+ "(player)");
-                if(player.GetComponent<PlayerController>().canRing){//如果我在外面且其他玩家在外面
-                    player.GetComponent<Animator>().SetBool("night_mask", false);
-                    GameObject.Find(kvp.Value.NickName + "(player)").transform.Find("Canvas")
-                    .transform.Find("Name").GetComponent<UnityEngine.UI.Text>().text = kvp.Value.NickName;
-                }
-                
+        _viewerRoom = me != null && me.IsInsideRoom ? me.CurrentRoomIndex : -1;
+
+        LodgeLighting lighting = LodgeLighting.Instance;
+        if (lighting != null)
+        {
+            for (int r = 0; r < GameConfig.MaxRooms; r++)
+            {
+                lighting.SetRoomVisible(r, VisibilityRules.IsRoomRevealed(_rules, _viewerRoom, r), _instant);
             }
+            lighting.SetOutsideDim(_rules && _viewerRoom >= 0, _instant);
         }
-        print("SwitchToOutside");
-    }
-    
-    public void SwitchToDay(){
-        foreach(var kvp in PhotonNetwork.CurrentRoom.Players){
-            if(PhotonNetwork.LocalPlayer != kvp.Value){//如果不是自己
-                GameObject.Find(kvp.Value.NickName+ "(player)").GetComponent<Animator>().SetBool("night_mask", false);
-            }
+        _instant = false;
+
+        foreach (PlayerController body in _gm.GetAllPlayerBodies())
+        {
+            if (body == null) continue;
+            body.ApplyVisibility(body.IsLocal
+                ? EntityVisibility.Visible
+                : VisibilityRules.ForBody(_rules, _viewerRoom, body.IsInsideRoom ? body.CurrentRoomIndex : -1));
         }
-        print("SwitchToDay");
-        
+
+        ComputerBehavior[] pcs = _gm.GetAllComputers();
+        if (pcs == null) return;
+        for (int i = 0; i < pcs.Length; i++)
+        {
+            if (pcs[i] != null) pcs[i].SetRevealed(VisibilityRules.IsRoomRevealed(_rules, _viewerRoom, i));
+        }
     }
-    
 }

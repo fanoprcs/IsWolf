@@ -1,176 +1,203 @@
-using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
-using Photon.Pun;
-public class ComputerBehavior : MonoBehaviourPunCallbacks
+
+/// <summary>電腦終端機的一行訊息。</summary>
+public struct TerminalLine
 {
-    [SerializeField] UnityEngine.Sprite computerOn;
-    [SerializeField] UnityEngine.Sprite computerOff;
-    [SerializeField] UnityEngine.Sprite computerMsg;
-    [SerializeField]GameObject ComputerPanel;
-    [SerializeField]GameObject GamePanel;
-    [SerializeField]GameObject MsgPanel;
-    [SerializeField]GameObject ComputerBtn;
-    [SerializeField]GameObject newMsgIcon;
-    [SerializeField]GameObject game;
-    [SerializeField]GameObject newMsg;
-    [SerializeField] UnityEngine.UI.Button EngineerBtn;
-    public UnityEngine.UI.Text chatRoom;
-    [SerializeField] UnityEngine.UI.InputField inputChatMessage;
-    [SerializeField] UnityEngine.UI.Button closeBtn;
-    [SerializeField] UnityEngine.UI.Button chatBtn;
-    
-    PlayerController _pc;
-    GameManager _gm;
-    private bool status = false;
-    public float radius;
-    public int computerKey;
-    public int mode;//白天要記得變回0
-    public int skinMode = 1;
-    public int connectedKey = 0;
-    
-    public bool belongsToEngineer = false;//是否該電腦屬於工程師
-    void Start()
+    public enum Kind { System, Peer, Mine }
+    public Kind Type;
+    public string Sender;
+    public string Text;
+
+    public TerminalLine(Kind type, string sender, string text)
     {
-        radius = 0.5f;
-        skinMode = 1;
-        mode = 0;
-        _gm = GameObject.Find("GameManager").GetComponent<GameManager>();
+        Type = type;
+        Sender = sender;
+        Text = text;
     }
+}
 
-    // Update is called once per frame
-    void Update()
-    {   
-        if(skinMode == 1){
-            GetComponent<SpriteRenderer>().sprite = computerOff;
-            newMsgIcon.SetActive(false);
-        }
-        else if(skinMode == 2){
-            GetComponent<SpriteRenderer>().sprite = computerOn;
-            newMsgIcon.SetActive(false);
-        }
-        else if(skinMode == 3){
-            GetComponent<SpriteRenderer>().sprite = computerMsg;
-            newMsgIcon.SetActive(true);
-        }
-        if(MsgPanel.activeInHierarchy && _gm.IsDayTime){//白天是否要直接將正在聊天的視窗關閉
-            MsgPanel.SetActive(false);
-            newMsg.SetActive(false);
-        }
-        Collider2D[] colliders = Physics2D.OverlapCircleAll(transform.position, radius);
-        bool alter = false;
-        
-        foreach (Collider2D collider in colliders)
+/// <summary>
+/// 客房電腦：
+/// - 9 間客房各自保存當晚對話；任何存活玩家皆可使用被工程師連線的電腦（不限房間主人），無字數限制。
+/// - 螢幕狀態（關機／開機／有新訊息）會改變畫面與房內光線，但只有看得到該房間的人才看得到變化。
+/// - 白天重置所有連線。
+/// </summary>
+public class ComputerBehavior : MonoBehaviour
+{
+    public int computerKey;       // 0..8 對應 Room 1..9
+    public int mode;              // 0=未連線, 1=當晚已連線
+    public int skinMode = 1;      // 1=關機, 2=開啟/已讀, 3=有新訊息提示
+    public int connectedKey = -1; // 連線對象的 computerKey (0..8)
+    public bool belongsToEngineer;
+
+    public readonly List<TerminalLine> History = new List<TerminalLine>();
+    public bool HasNewMessage { get { return skinMode == 3; } }
+    public bool IsPanelOpen { get { return _panelOpen; } }
+    /// <summary>使用者應站立的位置（桌子前方）。</summary>
+    public Vector2 UsePoint { get; private set; }
+
+    private const float FrameSeconds = 0.26f;
+
+    private GameManager _gm;
+    private SpriteRenderer _sr;
+    private SpriteRenderer _mark;
+    private LodgeLight _glow;
+    private AudioSource _hum;
+    private bool _revealed = true;
+    private bool _panelOpen;
+
+    public static ComputerBehavior Create(Transform parent, Vector3 position, int roomIndex, LodgeLighting lighting, GameManager gm)
+    {
+        GameObject go = new GameObject("Computer" + (roomIndex + 1));
+        go.transform.SetParent(parent, false);
+        go.transform.position = position;
+        ComputerBehavior pc = go.AddComponent<ComputerBehavior>();
+        pc._gm = gm;
+        pc.computerKey = roomIndex;
+        pc.UsePoint = (Vector2)position + new Vector2(0f, -8f / WhArt.Ppu);
+
+        pc._sr = go.AddComponent<SpriteRenderer>();
+        pc._sr.sortingLayerName = "Object";
+        pc._sr.sortingOrder = CharacterView.SortOrder(position.y);
+        pc._sr.sprite = WhArt.Frames("props", "pc_0")[0];
+
+        BoxCollider2D box = go.AddComponent<BoxCollider2D>();
+        box.size = new Vector2(44f, 14f) / WhArt.Ppu;
+        box.offset = new Vector2(0f, 7f) / WhArt.Ppu;
+
+        GameObject mark = new GameObject("NewMessage");
+        mark.transform.SetParent(go.transform, false);
+        mark.transform.localPosition = new Vector3(0f, 50f / WhArt.Ppu, 0f);
+        pc._mark = mark.AddComponent<SpriteRenderer>();
+        pc._mark.sprite = WhArt.Fx("emote_alert");
+        pc._mark.sortingLayerName = "Object";
+        pc._mark.sortingOrder = pc._sr.sortingOrder + 60;
+        pc._mark.enabled = false;
+
+        pc._hum = go.AddComponent<AudioSource>();
+        Sfx.ConfigurePositional(pc._hum, 5f);
+        if (lighting != null)
         {
-            if (collider.gameObject.name.Contains("(player)"))
-            {
-                PhotonView pv = collider.gameObject.GetComponent<PhotonView>();
-                if(pv.IsMine &&_gm.playerMap[pv.Owner][0] == 1){//還活著
-                    alter = true;
-                }
-            }
+            pc._glow = lighting.AddLight(position + new Vector3(0f, 22f / WhArt.Ppu, 0f), 58f, new Color(0.42f, 0.86f, 0.78f), 0.75f, 3, (byte)(roomIndex + 1), false);
+            pc._glow.Fade = 0f;
         }
-        if(alter){
-            ComputerBtn.SetActive(true);
-            if(belongsToEngineer){
-                if(GameObject.Find("Engineer").GetComponent<EngineerBehaviors>().alreadyUsed == false){
-                    EngineerBtn.interactable = true;
-                }
-            }
-            if(!status){
-                ComputerBtn.GetComponent<UnityEngine.UI.Button>().onClick.RemoveAllListeners();
-                ComputerBtn.GetComponent<UnityEngine.UI.Button>().onClick.AddListener(ShowContent);
-            }
-            status = true;
-        }
-        else{
-            if(status){
-                if(belongsToEngineer){
-                    EngineerBtn.interactable = false;
-                }
-                ComputerBtn.SetActive(false);
-                status = false;
-            }
-        }
+        return pc;
     }
-    public void ShowContent(){
-        _pc = GameObject.Find(PhotonNetwork.LocalPlayer.NickName + "(player)").GetComponent<PlayerController>();
-        if(ComputerPanel.activeInHierarchy){
-            ComputerPanel.SetActive(false);
-            if(skinMode != 3){
-                _gm.CallRpcPcSwitchStatus(computerKey, 1);
-            }
-            _pc.allowMovement = true;
-        }
-        else{
-            _pc.allowMovement = false;
-            ComputerPanel.SetActive(true);
-            if(skinMode != 3){
-                _gm.CallRpcPcSwitchStatus(computerKey, 2);
-                //newMsgIcon.SetActive(false);
-            }
-            else
-                newMsgIcon.SetActive(true);
-            game.GetComponent<UnityEngine.EventSystems.EventTrigger>().triggers.Clear();
-            var pointerClick = new UnityEngine.EventSystems.EventTrigger.Entry();
-            pointerClick.eventID = UnityEngine.EventSystems.EventTriggerType.PointerClick;
-            pointerClick.callback.AddListener((data) => ToLittleGame());
-            game.GetComponent<UnityEngine.EventSystems.EventTrigger>().triggers.Add(pointerClick);
 
-            if(mode == 1 && !_gm.IsDayTime){//當晚有被連上線且是晚上
-                newMsg.SetActive(true);
-                newMsg.GetComponent<UnityEngine.EventSystems.EventTrigger>().triggers.Clear();
-                pointerClick = new UnityEngine.EventSystems.EventTrigger.Entry();
-                pointerClick.eventID = UnityEngine.EventSystems.EventTriggerType.PointerClick;
-                pointerClick.callback.AddListener((data) => MsgRoom());
-                newMsg.GetComponent<UnityEngine.EventSystems.EventTrigger>().triggers.Add(pointerClick);
-            }
-            else{
-                newMsg.SetActive(false);
-            }
+    /// <summary>由 NightMask 控制：看不到這間房時，螢幕一律呈現關機，狀態變化不外洩。</summary>
+    public void SetRevealed(bool revealed)
+    {
+        _revealed = revealed;
+    }
+
+    private void Update()
+    {
+        int skin = _revealed ? skinMode : 1;
+        Sprite[] frames = WhArt.Frames("props", skin == 1 ? "pc_0" : skin == 2 ? "pc_1" : "pc_2");
+        _sr.sprite = frames[Mathf.FloorToInt(Time.time / FrameSeconds) % frames.Length];
+        _mark.enabled = skin == 3;
+        if (_mark.enabled)
+        {
+            float bob = Mathf.Floor(Mathf.PingPong(Time.time * 3.2f, 2.99f));
+            _mark.transform.localPosition = new Vector3(0f, (48f + bob) / WhArt.Ppu, 0f);
+        }
+        if (_glow != null) _glow.Fade = Mathf.MoveTowards(_glow.Fade, skin == 1 ? 0f : skin == 2 ? 0.7f : 1f, Time.deltaTime / 0.2f);
+    }
+
+    // ---------- 狀態 ----------
+
+    public void ResetDailyConnection()
+    {
+        mode = 0;
+        connectedKey = -1;
+        skinMode = 1;
+        History.Clear();
+        if (_panelOpen) TerminalPanel.Refresh(this);
+    }
+
+    public void SetConnected(int peerComputerKey)
+    {
+        mode = 1;
+        connectedKey = peerComputerKey;
+        skinMode = _panelOpen ? 2 : 3;
+        History.Clear();
+        History.Add(new TerminalLine(TerminalLine.Kind.System, "系統", "已建立加密連線，可開始文字交談。"));
+        if (_revealed) Sfx.PlayOn(_hum, "pc_connect");
+        if (_panelOpen) TerminalPanel.Refresh(this);
+    }
+
+    public void ReceiveMessage(string msg, int senderComputerKey)
+    {
+        if (!_panelOpen) skinMode = 3;
+        string sender = belongsToEngineer ? (senderComputerKey + 1) + " 號房電腦" : "工程師（駭客）";
+        History.Add(new TerminalLine(TerminalLine.Kind.Peer, sender, msg));
+        if (_revealed) Sfx.PlayOn(_hum, "pc_beep");
+        if (_panelOpen) TerminalPanel.Refresh(this);
+    }
+
+    public void AppendOwnSentMessage(string msg)
+    {
+        History.Add(new TerminalLine(TerminalLine.Kind.Mine, "我", msg));
+        if (_panelOpen) TerminalPanel.Refresh(this);
+    }
+
+    public string StatusLabel
+    {
+        get
+        {
+            if (mode == 1) return HasNewMessage ? "有新訊息" : "連線中";
+            return "離線";
         }
     }
-    public void CloseComputerPanel(){
-        _pc = GameObject.Find(PhotonNetwork.LocalPlayer.NickName + "(player)").GetComponent<PlayerController>();
-        if(ComputerPanel.activeInHierarchy){
-            ComputerPanel.SetActive(false);
-            if(skinMode != 3){
-                _gm.CallRpcPcSwitchStatus(computerKey, 1);
-            }
-            _pc.allowMovement = true;
+
+    // ---------- 互動 ----------
+
+    public void CollectOptions(List<InteractionOption> list)
+    {
+        list.Add(new InteractionOption(KeyCode.C, HasNewMessage ? "讀取訊息" : "使用電腦", "computer", ShowContent));
+    }
+
+    public void ShowContent()
+    {
+        if (_panelOpen)
+        {
+            CloseComputerPanel();
+            return;
         }
-    }
-    public void ToLittleGame(){
-        print("Game");
-    }
-    public void MsgRoom(){
-        print("Msg with Computer " + connectedKey);
+        PlayerController body = _gm != null ? _gm.GetLocalPlayerController() : null;
+        if (body == null || !body.IsAlive) return;
+        _panelOpen = true;
+        body.AddMovementLock("computer");
+        body.HoldPose(CharacterPose.Interact, transform.position + new Vector3(0f, 0.8f, 0f));
         _gm.CallRpcPcSwitchStatus(computerKey, 2);
-        //newMsgIcon.SetActive(false);
-        closeBtn.GetComponent<UnityEngine.UI.Button>().onClick.RemoveAllListeners();
-        closeBtn.GetComponent<UnityEngine.UI.Button>().onClick.AddListener(OnClickClose);
-        chatBtn.GetComponent<UnityEngine.UI.Button>().onClick.RemoveAllListeners();
-        chatBtn.GetComponent<UnityEngine.UI.Button>().onClick.AddListener(OnClickChat);
-        MsgPanel.SetActive(true);
+        TerminalPanel.Open(this);
     }
-    public void OnClickChat(){
-        string chatMessage = GetChatMessage();
-        if(IsValidMessage(chatMessage)){
-            _gm.CallRpcSendMsg(chatMessage, connectedKey, computerKey);
-        }
-        inputChatMessage.text = "";
+
+    public void CloseComputerPanel()
+    {
+        if (!_panelOpen) return;
+        _panelOpen = false;
+        TerminalPanel.Close(this);
+        if (_gm == null) return;
+        if (skinMode != 3) _gm.CallRpcPcSwitchStatus(computerKey, mode == 1 ? 2 : 1);
+        PlayerController body = _gm.GetLocalPlayerController();
+        if (body == null) return;
+        body.RemoveMovementLock("computer");
+        body.HoldPose(CharacterPose.Idle);
     }
-    public void OnClickClose(){
-        MsgPanel.SetActive(false);
-        _gm.CallRpcPcSwitchStatus(computerKey, 2);
-        //newMsgIcon.SetActive(false);
+
+    public void OnFocusLost()
+    {
+        CloseComputerPanel();
     }
-    
-    private string GetChatMessage(){
-        return inputChatMessage.text.Trim();//Trim是過濾字元，預設會過濾空白
+
+    /// <summary>送出一則終端機訊息。</summary>
+    public void SendMessageToPeer(string msg)
+    {
+        if (_gm == null || mode != 1 || connectedKey < 0) return;
+        if (_gm.CurrentPhase != GamePhase.night) return;
+        msg = msg == null ? string.Empty : msg.Trim();
+        if (msg.Length > 0) _gm.CallRpcSendMsg(msg, connectedKey, computerKey);
     }
-    private bool IsValidMessage(string str){//言論審查
-        return true;
-    }
-    
 }
